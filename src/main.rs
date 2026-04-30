@@ -1,5 +1,8 @@
+mod leaderboard;
+
 use eframe::egui;
-use egui::{pos2, Align2, Color32, FontId, Painter, Rect, Stroke, Vec2};
+use egui::{Color32, Rect, Vec2};
+use leaderboard::{Leaderboard, LeaderboardEntry};
 use rand::seq::SliceRandom;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,6 +37,14 @@ struct MorseTrainer {
     decode_rx: UnboundedReceiver<u64>,
     decode_id: u64,
     is_waiting_for_pause: bool,
+
+    // Leaderboard / scoring
+    leaderboard: Leaderboard,
+    show_leaderboard: bool,
+    show_name_dialog: bool,
+    player_name_input: String,
+    score: u64,
+    total_attempts: u64,
 }
 
 impl MorseTrainer {
@@ -49,8 +60,8 @@ impl MorseTrainer {
             space_down: false,
             press_start: None,
             session_start: Instant::now(),
-            dot_threshold: Duration::from_millis(250),
-            pause_threshold: Duration::from_millis(800),
+            dot_threshold: Duration::from_millis(125),
+            pause_threshold: Duration::from_millis(600),
             morse_maps: HashMap::new(),
             char_sets: HashMap::new(),
             feedback: None,
@@ -60,6 +71,12 @@ impl MorseTrainer {
             decode_rx: rx,
             decode_id: 0,
             is_waiting_for_pause: false,
+            leaderboard: Leaderboard::load(),
+            show_leaderboard: false,
+            show_name_dialog: false,
+            player_name_input: String::new(),
+            score: 0,
+            total_attempts: 0,
         };
 
         trainer.build_morse_tables();
@@ -95,7 +112,7 @@ impl MorseTrainer {
 
     fn generate_target(&mut self) {
         let chars = self.char_sets.get(&self.language).unwrap();
-        let len = rand::random::<usize>() % 3 + 3;
+        let len = rand::random::<usize>() % 3 + 5;
         let mut rng = rand::thread_rng();
         self.target_text = (0..len)
             .map(|_| chars.choose(&mut rng).unwrap())
@@ -131,8 +148,10 @@ impl MorseTrainer {
     }
 
     fn check_input(&mut self) {
+        self.total_attempts += 1;
         if self.decoded_text == self.target_text {
-            self.feedback = Some(("✅ Совпадение! Новый раунд.".to_string(), true));
+            self.score += 100;
+            self.feedback = Some((format!("✅ Совпадение! +100 очков (Всего: {})", self.score), true));
             self.decoded_text.clear();
             self.current_morse.clear();
             self.generate_target();
@@ -142,15 +161,38 @@ impl MorseTrainer {
         self.feedback_time = Some(Instant::now());
     }
 
+    fn submit_score(&mut self) {
+        if self.player_name_input.trim().is_empty() {
+            return;
+        }
+        let lang_str = match self.language {
+            Language::English => "English",
+            Language::Russian => "Russian",
+        };
+        let entry = LeaderboardEntry {
+            name: self.player_name_input.trim().to_string(),
+            language: lang_str.to_string(),
+            score: self.score,
+            time_seconds: Instant::now().duration_since(self.session_start).as_secs(),
+            date: Leaderboard::current_date(),
+        };
+        self.leaderboard.add(entry);
+        self.show_name_dialog = false;
+        self.player_name_input.clear();
+        self.score = 0;
+        self.total_attempts = 0;
+        self.session_start = Instant::now();
+    }
+
     fn format_duration(d: Duration) -> String {
         let secs = d.as_secs();
         format!("{:02}:{:02}", secs / 60, secs % 60)
     }
 
-    fn draw_morse_tree(&self, painter: &egui::Painter, rect: egui::Rect) {
+    fn draw_morse_tree(&self, painter: &egui::Painter, rect: Rect) {
         // Ограничиваем область рисования
         let max_h = rect.height().min(320.0);
-        let tree_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), max_h));
+        let tree_rect = Rect::from_min_size(rect.min, egui::vec2(rect.width(), max_h));
 
         let cx = tree_rect.center().x;
         let top = tree_rect.top() + 15.0;
@@ -222,7 +264,7 @@ impl MorseTrainer {
 
         // Рисуем узлы
         let radius = 11.0;
-        for (i, n) in nodes.iter().enumerate() {
+        for (_i, n) in nodes.iter().enumerate() {
             let center = pos(n.2, n.3 as f32);
             let bg = egui::Color32::from_gray(30);
             painter.circle(center, radius, bg, egui::Stroke::new(1.5, egui::Color32::from_gray(160)));
@@ -277,6 +319,8 @@ impl eframe::App for MorseTrainer {
                 ui.heading("📡 Тренер Азбуки Морзе");
                 ui.separator();
                 ui.label(format!("⏱ {}", Self::format_duration(now.duration_since(self.session_start))));
+                ui.separator();
+                ui.label(format!("🏅 Очки: {}", self.score));
                 if self.is_waiting_for_pause {
                     ui.spinner();
                     ui.label("⏳ Ожидание паузы...");
@@ -285,7 +329,7 @@ impl eframe::App for MorseTrainer {
 
             ui.separator();
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_source("lang_combo")
+egui::ComboBox::from_id_salt("lang_combo")
                     .selected_text(match self.language {
                         Language::English => "🇬🇧 English",
                         Language::Russian => "🇷🇺 Русский",
@@ -305,6 +349,19 @@ impl eframe::App for MorseTrainer {
                 if ui.button("🗑 Очистить всё").clicked() {
                     self.decoded_text.clear();
                     self.current_morse.clear();
+                }
+
+                ui.separator();
+                if ui.button("🏆 Таблица лидеров").clicked() {
+                    self.show_leaderboard = !self.show_leaderboard;
+                }
+                if ui.button("💾 Сохранить счёт").clicked() {
+                    if self.score > 0 {
+                        self.show_name_dialog = true;
+                    } else {
+                        self.feedback = Some(("Нет очков для сохранения.".to_string(), false));
+                        self.feedback_time = Some(Instant::now());
+                    }
                 }
             });
 
@@ -346,12 +403,82 @@ impl eframe::App for MorseTrainer {
             ui.advance_cursor_after_rect(tree_rect);
         });
 
-        // Обработка Enter
-        ctx.input_mut(|i| {
-            if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
-                self.check_input();
-            }
-        });
+        // Окно таблицы лидеров
+        if self.show_leaderboard {
+            egui::Window::new("🏆 Таблица лидеров")
+                .collapsible(false)
+                .resizable(true)
+                .default_size([450.0, 350.0])
+                .show(ctx, |ui| {
+                    if self.leaderboard.entries.is_empty() {
+                        ui.label("Пока нет записей.");
+                    } else {
+                        egui::Grid::new("leaderboard_grid")
+                            .striped(true)
+                            .num_columns(5)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("#").strong());
+                                ui.label(egui::RichText::new("Имя").strong());
+                                ui.label(egui::RichText::new("Язык").strong());
+                                ui.label(egui::RichText::new("Очки").strong());
+                                ui.label(egui::RichText::new("Время").strong());
+                                ui.label(egui::RichText::new("Дата").strong());
+                                ui.end_row();
+
+                                for (i, entry) in self.leaderboard.entries.iter().enumerate() {
+                                    ui.label(format!("{}", i + 1));
+                                    ui.label(&entry.name);
+                                    ui.label(&entry.language);
+                                    ui.label(format!("{}", entry.score));
+                                    ui.label(Leaderboard::formatted_time(Duration::from_secs(entry.time_seconds)));
+                                    ui.label(&entry.date);
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                    ui.separator();
+                    if ui.button("Закрыть").clicked() {
+                        self.show_leaderboard = false;
+                    }
+                });
+        }
+
+        // Диалог ввода имени
+        if self.show_name_dialog {
+            egui::Window::new("💾 Сохранить счёт")
+                .collapsible(false)
+                .resizable(false)
+                .default_size([300.0, 120.0])
+                .show(ctx, |ui| {
+                    ui.label("Введите ваше имя:");
+                    ui.text_edit_singleline(&mut self.player_name_input);
+                    ui.horizontal(|ui| {
+                        if ui.button("Сохранить").clicked() {
+                            self.submit_score();
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.show_name_dialog = false;
+                            self.player_name_input.clear();
+                        }
+                    });
+                });
+
+            // Enter в диалоге подтверждает сохранение
+            ctx.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    self.submit_score();
+                }
+            });
+        }
+
+        // Обработка Enter (проверка ввода) только если диалог закрыт
+        if !self.show_name_dialog {
+            ctx.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    self.check_input();
+                }
+            });
+        }
     }
 }
 
